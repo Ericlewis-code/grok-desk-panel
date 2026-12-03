@@ -9,6 +9,20 @@ __pycache__/
 .idea/
 .vscode/
 *.log
+*.err
 *.wav
 *.webm
+*.part
 uploads/
+
+# Flash images are too large for git. Keep image/FLASH-README.txt.
+image/*.zip
+
+# Accidental nested copy of this repo (duplicate of the tracked starter).
+/grok-desk-panel/
+
+# Local test and overnight artifacts
+kiosk-env-override.txt
+remote-kiosk-check.sh
+remote-kiosk-check2.sh
+voice-test-*
