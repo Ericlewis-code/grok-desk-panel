@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import tempfile
 import time
@@ -279,21 +280,82 @@ async def ask(request: Request) -> JSONResponse:
     return JSONResponse(result, status_code=status_code)
 
 
+_whisper_model: Any = None
+_log = logging.getLogger("uvicorn.error")
+DEBUG_UPLOAD_DIR = ROOT / "uploads"
+DEBUG_UPLOAD_KEEP = 10
+# Quiet mics are normal on the Car Thing; scale speech up to this peak before
+# transcribing, never by more than MAX_GAIN.
+TARGET_PEAK = 0.9
+SILENCE_PEAK = 0.002  # below this the clip is just mic noise; do not boost or transcribe it
+HALLUCINATIONS = {"you", "thank you", "thanks", "thanks for watching", "bye", "so", "the", "uh", "um", "okay"}
+MAX_GAIN = 40.0
+
+
+def _get_model():
+    global _whisper_model
+    if _whisper_model is None:
+        from faster_whisper import WhisperModel
+
+        _whisper_model = WhisperModel("small.en", device="cpu", compute_type="int8")
+    return _whisper_model
+
+
+def _save_debug_upload(data: bytes, suffix: str) -> None:
+    """Keep the last few raw uploads (uploads/ is gitignored) so a bad clip can be inspected."""
+    try:
+        DEBUG_UPLOAD_DIR.mkdir(exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        (DEBUG_UPLOAD_DIR / ("voice-" + stamp + suffix)).write_bytes(data)
+        old = sorted(DEBUG_UPLOAD_DIR.glob("voice-*"))[:-DEBUG_UPLOAD_KEEP]
+        for path in old:
+            path.unlink()
+    except OSError:
+        pass
+
+
 def _transcribe(path: str) -> tuple[str | None, str | None]:
     try:
-        from faster_whisper import WhisperModel
+        from faster_whisper import decode_audio
     except ImportError:
         return None, "speech-to-text not set up yet"
     try:
-        model = WhisperModel("small.en", device="cpu", compute_type="int8")
-        segments, _info = model.transcribe(path, language="en")
+        audio = decode_audio(path, sampling_rate=16000)
+        seconds = len(audio) / 16000.0
+        peak = float(abs(audio).max()) if len(audio) else 0.0
+        rms = float((audio.astype("float64") ** 2).mean() ** 0.5) if len(audio) else 0.0
+        if peak < SILENCE_PEAK:
+            _log.info("voice: %.2fs peak=%.4f rms=%.4f -> silent, skipped", seconds, peak, rms)
+            return None, "I could not hear any words (the mic level was very low: peak %.4f). Speak closer to the Car Thing and try again." % peak
+        gain = 1.0
+        if 0.0 < peak < TARGET_PEAK:
+            gain = min(TARGET_PEAK / peak, MAX_GAIN)
+            audio = (audio * gain).astype("float32")
+        model = _get_model()
+        segments, _info = model.transcribe(
+            audio,
+            language="en",
+            beam_size=5,
+            vad_filter=False,
+            condition_on_previous_text=False,
+        )
         text = " ".join(segment.text.strip() for segment in segments).strip()
+        _log.info(
+            "voice: %.2fs peak=%.4f rms=%.4f gain=%.1fx text=%r",
+            seconds, peak, rms, gain, text,
+        )
+        # Whisper invents stock phrases on boosted background noise; drop them.
+        if rms < 0.004 and text.lower().strip(" .!?,") in HALLUCINATIONS:
+            _log.info("voice: dropped probable hallucination %r", text)
+            text = ""
         if not text:
-            return None, "I could not hear any words in that recording."
+            if peak < 0.01:
+                return None, "I could not hear any words (the mic level was very low: peak %.4f). Speak closer to the Car Thing and try again." % peak
+            return None, "I could not hear any words in that recording (%.1fs, peak %.3f). Try again a little closer to the Car Thing." % (seconds, peak)
         return text, None
     except Exception as exc:
+        _log.warning("voice: transcription failed: %s", exc)
         return None, "Transcription failed: " + str(exc)
-
 
 @app.post("/voice")
 async def voice(file: UploadFile = File(...)) -> JSONResponse:
@@ -310,6 +372,8 @@ async def voice(file: UploadFile = File(...)) -> JSONResponse:
     data = await file.read()
     if not data:
         return JSONResponse({"ok": False, "error": "Empty audio upload."}, status_code=400)
+    _save_debug_upload(data, suffix)
+    _log.info("voice: upload %d bytes as %s", len(data), file.content_type)
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
     try:
         tmp.write(data)
