@@ -53,8 +53,12 @@
     }).format(now) + " · Pacific";
   }
 
+  // The Car Thing has no RTC or NTP over USB, so its own clock is wrong.
+  // clockOffsetMs = (PC time from the server's Date header) - (this device's time).
+  var clockOffsetMs = 0;
+
   function tick() {
-    var now = new Date();
+    var now = new Date(Date.now() + clockOffsetMs);
     clockEl.textContent = formatTime(now);
     dateEl.textContent = formatDate(now);
   }
@@ -396,7 +400,25 @@
     isBusy: busy
   };
 
-  fetch("/status", { headers: authHeaders() })
+  function syncClock() {
+    var sent = Date.now();
+    return fetch("/status", { headers: authHeaders(), cache: "no-store" })
+      .then(function (res) {
+        var received = Date.now();
+        var header = res.headers.get("Date");
+        var serverMs = header ? Date.parse(header) : NaN;
+        if (!isNaN(serverMs)) {
+          // Date has 1 s resolution: assume the middle of that second.
+          clockOffsetMs = serverMs + 500 - (sent + received) / 2;
+          tick();
+        }
+        return res;
+      });
+  }
+
+  setInterval(function () { syncClock().catch(function () {}); }, 60 * 1000);
+
+  syncClock()
     .then(function (res) { return res.json(); })
     .then(function (body) {
       demoMode = !body || body.demo !== false;

@@ -69,4 +69,8 @@ if (Test-TunnelRunning) {
     Write-Host "Tunnel PID $($tun.Id). Leave that window open. If SSH asks to trust the host, type yes. The root password is empty."
 }
 
+# The Car Thing has no RTC or NTP over USB, so set its clock from this PC.
+# (The panel also corrects itself from the server's Date header.)
+$epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+& ssh -o BatchMode=yes -o ConnectTimeout=8 "root@$Device" "date -u -s @$epoch >/dev/null && timedatectl set-timezone America/Los_Angeles && date" 2>&1 | ForEach-Object { Write-Host "Car Thing clock: $_" }
 Write-Host "Done. The Car Thing kiosk should load http://localhost:8443/ through the tunnel."

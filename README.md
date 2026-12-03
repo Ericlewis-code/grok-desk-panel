@@ -144,6 +144,18 @@ The first build is slow. Subsequent builds reuse sstate and ccache.
 
 The Car Thing has **no built-in Wi-Fi**. The USB port boots as a gadget (power plus the USB network). The images documented in `image/FLASH-README.txt` also ship some USB Wi-Fi modules; switching the OTG port to host mode with `superbird-usb-role` drops the gadget network unless you confirm or persist the role. Test that on the dev image first, with another way back in (UART, or SSH before you flip).
 
+## Microphone and clock fixes (3 December 2026)
+
+**"No microphone available" on tap.** The Car Thing's only capture device is `hw:0,0` / `hw:0,1`, which accepts **4-channel S32_LE** and rejects the 2-channel S16 stream Chromium asks ALSA `default` for (journal: `PcmHwParams: Invalid argument`). Chromium then reports no usable input and `panel.js` shows the message. The rootfs is read-only, but the kiosk runs as root with `HOME=/var/lib/chromium-kiosk`, so the fix is an ALSA user config there:
+
+```
+scp scripts/car-thing.asoundrc root@10.42.1.234:/var/lib/chromium-kiosk/.asoundrc
+ssh root@10.42.1.234 "systemctl restart chromium-kiosk"
+```
+
+It wraps the hardware in `dsnoop` (so Chromium can probe and record at once) and `plug` (channel and format conversion). It lives on `/var`, so it survives reboots. This is in addition to the quoted `KIOSK_EXTRA` flags above.
+
+**Wrong time on the panel.** The Car Thing has no RTC and no NTP over USB, so its clock was about 2 h 40 min behind and `panel.js` formatted that. The panel now reads the PC's time from the `Date` header of `/status` (re-synced every minute) and formats it as `America/Los_Angeles`, so it stays right after any reboot. `scripts/start-panel.ps1` also sets the device clock and timezone from the PC.
 ## Security
 
 - `XAI_API_KEY` lives only in `.env` on the PC. `.env` is gitignored. Never put the key in `CHROMIUM_KIOSK_URL`, `kiosk-env`, the page, or a git commit.
