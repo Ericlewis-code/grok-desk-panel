@@ -27,3 +27,6 @@ remote-kiosk-check.sh
 remote-kiosk-check2.sh
 voice-test-*
 *.bak-*
+
+# Little Electro link logs (messages)
+electro-*.jsonl

@@ -1,4 +1,4 @@
-# Starts the Electro desk-panel server and the SSH reverse tunnel when they
+# Starts the Little Electro desk-panel server and the SSH reverse tunnel when they
 # are not already running. Does not stop or replace an existing listener.
 #
 # Usage (from any directory):

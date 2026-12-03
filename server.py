@@ -3,19 +3,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 import logging
 import os
+import re
 import tempfile
 import time
-from collections import defaultdict, deque
+import uuid
+from collections import OrderedDict, defaultdict, deque
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parent
@@ -27,8 +33,18 @@ XAI_MODEL = (os.getenv("XAI_MODEL") or "grok-4.7").strip()
 PANEL_TOKEN = (os.getenv("PANEL_TOKEN") or "").strip()
 XAI_CHAT_URL = "https://api.x.ai/v1/chat/completions"
 
+ELECTRO_WEBHOOK_URL = (os.getenv("LITTLE_ELECTRO_WEBHOOK_URL") or "").strip()
+ELECTRO_WEBHOOK_SECRET = (os.getenv("LITTLE_ELECTRO_WEBHOOK_SECRET") or "").strip()
+XAI_TTS_URL = "https://api.x.ai/v1/tts"
+TTS_VOICE = (os.getenv("TTS_VOICE") or "leo").strip()
+try:
+    TTS_SPEED = float(os.getenv("TTS_SPEED") or "1.25")
+except ValueError:
+    TTS_SPEED = 1.25
+
 SYSTEM_PROMPT = (
-    "You are Electro, a friendly desk companion on a small 800 by 480 panel. "
+    "You are Little Electro, Electro's desk-panel sidekick: a friendly companion on a small "
+    "800 by 480 panel. Electro is the bigger assistant who helps Eric; you are the little one on his desk. "
     "Keep answers short: two to four sentences that can be spoken aloud, then "
     "a little more detail if it helps. Be useful, warm, and concise. "
     "The user's timezone is America/Los_Angeles (Pacific). "
@@ -102,7 +118,11 @@ def _rate_ok(ip: str) -> bool:
 @app.middleware("http")
 async def protect(request: Request, call_next):
     path = request.url.path
-    is_api = path in ("/ask", "/voice") or path.startswith("/ask") or path.startswith("/voice")
+    is_api = (
+        path in ("/ask", "/voice", "/describe", "/tts", "/electro/send")
+        or path.startswith("/ask")
+        or path.startswith("/voice")
+    )
     if not _allowed(request, require_token_on_lan=is_api and bool(PANEL_TOKEN)):
         return JSONResponse(
             {"ok": False, "error": "Forbidden. Use a LAN address or a valid panel token."},
@@ -130,11 +150,14 @@ async def keytest() -> FileResponse:
 async def status() -> dict[str, Any]:
     return {
         "ok": True,
-        "assistant": "Electro",
+        "assistant": "Little Electro",
         "demo": not bool(XAI_API_KEY),
         "model": XAI_MODEL if XAI_API_KEY else None,
         "token_required": bool(PANEL_TOKEN),
         "speech_to_text": _whisper_available(),
+        "tts": bool(XAI_API_KEY),
+        "tts_voice": TTS_VOICE,
+        "electro_link": bool(ELECTRO_WEBHOOK_URL and ELECTRO_WEBHOOK_SECRET),
     }
 
 
@@ -170,19 +193,19 @@ def _canned_answer(question: str) -> dict[str, Any]:
     elif any(w in q for w in ("news", "headline", "brief")):
         spoken = (
             "Here's a sample news brief: nothing here is a real headline. "
-            "When an API key is set, Electro will summarize the day's news for you."
+            "When an API key is set, Little Electro will summarize the day's news for you."
         )
         sources = ["Sample source · not a live briefing"]
     elif "sample voice" in q or q == "sample voice question":
         spoken = (
-            "I'm Electro, your desk companion. This is a sample reply. "
+            "I'm Little Electro, your desk companion. This is a sample reply. "
             "On the real Car Thing, I would hear you through the microphone "
             "and answer from the API running on your PC."
         )
         sources = ["Sample source · not a live citation"]
     else:
         spoken = (
-            "Here's a sample answer from Electro. In the live desk panel, "
+            "Here's a sample answer from Little Electro. In the live desk panel, "
             "this would come from the API on your PC. This demo never calls it."
         )
         sources = ["Sample source · not a live citation"]
@@ -216,6 +239,10 @@ def _pacific_now_label() -> str:
 
 async def _ask_xai(question: str) -> dict[str, Any]:
     messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if _WEATHER_RE.search(question):
+        context = await _weather_context()
+        if context:
+            messages.append({"role": "system", "content": context})
     messages.extend(_history)
     messages.append({"role": "user", "content": question})
     headers = {
@@ -358,7 +385,7 @@ def _transcribe(path: str) -> tuple[str | None, str | None]:
         return None, "Transcription failed: " + str(exc)
 
 @app.post("/voice")
-async def voice(file: UploadFile = File(...)) -> JSONResponse:
+async def voice(request: Request, file: UploadFile = File(...)) -> JSONResponse:
     if not _whisper_available():
         return JSONResponse(
             {
@@ -387,6 +414,15 @@ async def voice(file: UploadFile = File(...)) -> JSONResponse:
     if err:
         code = 501 if "not set up" in err else 400
         return JSONResponse({"ok": False, "error": err}, status_code=code)
+    if request.query_params.get("mode") == "electro":
+        return JSONResponse(
+            {"ok": True, "action": "electro", "kind": "ask", "message": text, "transcript": text}
+        )
+    intent = _voice_intent(text or "")
+    if intent:
+        intent.update({"ok": True, "transcript": text})
+        _log.info("voice: intent %s", intent.get("action"))
+        return JSONResponse(intent)
     if not XAI_API_KEY:
         result = _canned_answer(text or "")
         result["transcript"] = text
@@ -395,6 +431,431 @@ async def voice(file: UploadFile = File(...)) -> JSONResponse:
     result["transcript"] = text
     status_code = 200 if result.get("ok") else 502
     return JSONResponse(result, status_code=status_code)
+
+
+# ---------------------------------------------------------------------------
+# Weather (Open-Meteo, no key). The Car Thing has no internet; the PC fetches.
+# ---------------------------------------------------------------------------
+WEATHER_PLACE = "Los Angeles"
+WEATHER_LAT, WEATHER_LON = 34.05, -118.24
+WEATHER_TZ = "America/Los_Angeles"
+WEATHER_TTL = 600.0
+_WEATHER_RE = re.compile(
+    r"\b(weather|temperature|forecast|rain|raining|rainy|umbrella|humid|humidity|windy|wind|"
+    r"sunny|cloudy|hot|cold|warm|chilly|jacket|coat|outside|snow|storm)\b",
+    re.IGNORECASE,
+)
+WMO_CODES = {
+    0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Freezing fog",
+    51: "Light drizzle", 53: "Drizzle", 55: "Heavy drizzle",
+    56: "Freezing drizzle", 57: "Heavy freezing drizzle",
+    61: "Light rain", 63: "Rain", 65: "Heavy rain",
+    66: "Freezing rain", 67: "Heavy freezing rain",
+    71: "Light snow", 73: "Snow", 75: "Heavy snow", 77: "Snow grains",
+    80: "Light showers", 81: "Showers", 82: "Heavy showers",
+    85: "Snow showers", 86: "Heavy snow showers",
+    95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Severe thunderstorm with hail",
+}
+_weather_cache: dict[str, Any] = {"at": 0.0, "data": None}
+
+
+def _wmo(code: Any) -> str:
+    try:
+        return WMO_CODES.get(int(code), "Unknown conditions")
+    except (TypeError, ValueError):
+        return "Unknown conditions"
+
+
+def _hour_label(iso: str) -> str:
+    hour = int(iso[11:13])
+    suffix = "AM" if hour < 12 else "PM"
+    return str(hour % 12 or 12) + " " + suffix
+
+
+def _weather_shape(raw: dict[str, Any]) -> dict[str, Any]:
+    cur = raw["current"]
+    daily = raw["daily"]
+    hourly = raw["hourly"]
+    now_hour = str(cur["time"])[:13]
+    start = 0
+    for i, stamp in enumerate(hourly["time"]):
+        if str(stamp)[:13] >= now_hour:
+            start = i
+            break
+    nxt = []
+    for i in range(start + 1, min(start + 7, len(hourly["time"]))):
+        nxt.append(
+            {
+                "time": _hour_label(hourly["time"][i]),
+                "temp_f": round(hourly["temperature_2m"][i]),
+                "condition": _wmo(hourly["weather_code"][i]),
+                "precip_pct": hourly["precipitation_probability"][i],
+            }
+        )
+    data = {
+        "place": WEATHER_PLACE,
+        "observed_at": cur["time"],
+        "temp_f": round(cur["temperature_2m"]),
+        "feels_like_f": round(cur["apparent_temperature"]),
+        "condition": _wmo(cur["weather_code"]),
+        "humidity_pct": cur["relative_humidity_2m"],
+        "wind_mph": round(cur["wind_speed_10m"]),
+        "is_day": bool(cur.get("is_day", 1)),
+        "high_f": round(daily["temperature_2m_max"][0]),
+        "low_f": round(daily["temperature_2m_min"][0]),
+        "precip_chance_pct": daily["precipitation_probability_max"][0],
+        "next_hours": nxt,
+        "source": "Open-Meteo",
+    }
+    data["summary"] = "%s · %d°F · %s · H %d° / L %d°" % (
+        data["place"], data["temp_f"], data["condition"], data["high_f"], data["low_f"],
+    )
+    return data
+
+
+async def _weather_get() -> tuple[dict[str, Any] | None, str | None]:
+    cached = _weather_cache["data"]
+    if cached and time.monotonic() - _weather_cache["at"] < WEATHER_TTL:
+        return cached, None
+    params = {
+        "latitude": WEATHER_LAT,
+        "longitude": WEATHER_LON,
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day",
+        "hourly": "temperature_2m,weather_code,precipitation_probability",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+        "temperature_unit": "fahrenheit",
+        "wind_speed_unit": "mph",
+        "timezone": WEATHER_TZ,
+        "forecast_days": 2,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get("https://api.open-meteo.com/v1/forecast", params=params)
+        response.raise_for_status()
+        data = _weather_shape(response.json())
+    except Exception as exc:
+        _log.warning("weather: fetch failed: %s", exc)
+        if cached:
+            return cached, None
+        return None, "Weather service unreachable from the PC."
+    _weather_cache["data"] = data
+    _weather_cache["at"] = time.monotonic()
+    return data, None
+
+
+async def _weather_context() -> str | None:
+    data, _err = await _weather_get()
+    if not data:
+        return None
+    hours = "; ".join(
+        "%s %d°F %s" % (h["time"], h["temp_f"], h["condition"].lower()) for h in data["next_hours"]
+    )
+    return (
+        "LIVE WEATHER for %s (real data from Open-Meteo, observed %s Pacific). "
+        "Right now: %d°F (feels like %d°F), %s, humidity %s%%, wind %d mph. "
+        "Today: high %d°F, low %d°F, chance of precipitation %s%%. Next hours: %s. "
+        "Use these real numbers to answer the user's weather question in a couple of "
+        "short, speakable sentences. Do not say you lack live weather data."
+        % (
+            data["place"], data["observed_at"].replace("T", " "), data["temp_f"],
+            data["feels_like_f"], data["condition"].lower(), data["humidity_pct"],
+            data["wind_mph"], data["high_f"], data["low_f"], data["precip_chance_pct"], hours,
+        )
+    )
+
+
+@app.get("/weather")
+async def weather() -> JSONResponse:
+    data, err = await _weather_get()
+    if not data:
+        return JSONResponse({"ok": False, "error": err or "No weather data."}, status_code=502)
+    out = dict(data)
+    out["ok"] = True
+    return JSONResponse(out)
+
+
+# ---------------------------------------------------------------------------
+# Shared xAI chat helper, "what's on screen", and voice intents
+# ---------------------------------------------------------------------------
+async def _xai_complete(messages: list[dict[str, str]]) -> tuple[str | None, str | None]:
+    headers = {"Authorization": "Bearer " + XAI_API_KEY, "Content-Type": "application/json"}
+    payload = {"model": XAI_MODEL, "messages": messages, "stream": False}
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.post(XAI_CHAT_URL, headers=headers, json=payload)
+    if response.status_code >= 400:
+        return None, "The xAI API returned HTTP " + str(response.status_code) + "."
+    try:
+        text = response.json()["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None, "Unexpected API response."
+    if not isinstance(text, str) or not text.strip():
+        return None, "The API returned an empty answer."
+    return text.strip(), None
+
+
+DESCRIBE_PROMPT = (
+    "You are Little Electro, Electro's desk-panel sidekick, a small 800 by 480 screen on a desk. "
+    "Below is a JSON snapshot of what your own screen is showing right now (read from the page, "
+    "not an image). In one or two short sentences, describe what is on screen as if saying it "
+    "aloud: the time and date, any weather, any question and answer, and whether you are "
+    "listening, thinking, or muted. Do not mention JSON, snapshots, or element names."
+)
+
+_DESCRIBE_RE = re.compile(
+    r"what('?s| is| are)\s+(currently\s+)?(on|showing on)\s+(the\s+|my\s+|your\s+)?(screen|display|panel)"
+    r"|describe\s+(the\s+|my\s+|your\s+)?(screen|display|panel)"
+    r"|what\s+am\s+i\s+(looking|seeing)\s+(at|on)"
+    r"|what\s+do\s+you\s+(see|show)\s+on\s+(the\s+|your\s+)?(screen|display)",
+    re.IGNORECASE,
+)
+_ELECTRO_RE = re.compile(
+    r"^\W*(?:hey\s+|please\s+|can\s+you\s+)?(ask|tell|message|ping|send)\s+electr(?:o|a)\b[\s,:.\-]*(?:to\s+|that\s+|about\s+)?(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _voice_intent(text: str) -> dict[str, Any] | None:
+    if _DESCRIBE_RE.search(text):
+        return {"action": "describe"}
+    match = _ELECTRO_RE.match(text.strip())
+    if match:
+        verb = match.group(1).lower()
+        message = match.group(2).strip().strip('"').strip()
+        return {
+            "action": "electro",
+            "kind": "tell" if verb in ("tell", "message", "send") else "ask",
+            "message": message,
+        }
+    return None
+
+
+def _local_describe(snap: dict[str, Any]) -> str:
+    parts = ["The screen shows %s, %s." % (snap.get("clock", "the time"), snap.get("date", "today"))]
+    if snap.get("weather"):
+        parts.append("The weather tile reads " + str(snap["weather"]) + ".")
+    if snap.get("answer"):
+        parts.append("It is showing an answer to: " + str(snap.get("question", "your question")) + ".")
+    return " ".join(parts)
+
+
+@app.post("/describe")
+async def describe(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    snap = body.get("snapshot") if isinstance(body, dict) else None
+    if not isinstance(snap, dict):
+        return JSONResponse({"ok": False, "error": "Missing screen snapshot."}, status_code=400)
+    if not XAI_API_KEY:
+        return JSONResponse({"ok": True, "demo": True, "text": _local_describe(snap), "sources": []})
+    compact = json.dumps(snap, ensure_ascii=False)[:4000]
+    text, err = await _xai_complete(
+        [
+            {"role": "system", "content": DESCRIBE_PROMPT},
+            {"role": "user", "content": "Screen snapshot:\n" + compact},
+        ]
+    )
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=502)
+    return JSONResponse({"ok": True, "demo": False, "text": text, "sources": [], "model": XAI_MODEL})
+
+
+# ---------------------------------------------------------------------------
+# Text to speech: xAI /v1/tts, voice Leo at 1.25x (Electro's voice)
+# ---------------------------------------------------------------------------
+_TTS_CACHE: "OrderedDict[str, bytes]" = OrderedDict()
+_TTS_CACHE_MAX = 24
+TTS_MAX_CHARS = 1500
+
+
+def _tts_clean(text: str) -> str:
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text or "")
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"[*_`#>]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > TTS_MAX_CHARS:
+        cut = text[:TTS_MAX_CHARS]
+        end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+        text = cut[: end + 1] if end > 200 else cut
+    return text
+
+
+@app.post("/tts")
+async def tts(request: Request) -> Response:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    text = _tts_clean(str(body.get("text", "")) if isinstance(body, dict) else "")
+    if not text:
+        return JSONResponse({"ok": False, "error": "Nothing to say."}, status_code=400)
+    if not XAI_API_KEY:
+        return JSONResponse({"ok": False, "error": "TTS needs XAI_API_KEY."}, status_code=501)
+    key = hashlib.sha1(("%s|%s|%s" % (TTS_VOICE, TTS_SPEED, text)).encode("utf-8")).hexdigest()
+    audio = _TTS_CACHE.get(key)
+    cached = audio is not None
+    started = time.monotonic()
+    if audio is None:
+        payload = {
+            "text": text,
+            "voice_id": TTS_VOICE,
+            "language": "en",
+            "speed": TTS_SPEED,
+            "text_normalization": True,
+            "output_format": {"codec": "mp3", "sample_rate": 24000, "bit_rate": 128000},
+        }
+        headers = {"Authorization": "Bearer " + XAI_API_KEY, "Content-Type": "application/json"}
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                response = await client.post(XAI_TTS_URL, headers=headers, json=payload)
+        except Exception as exc:
+            _log.warning("tts: request failed: %s", exc)
+            return JSONResponse({"ok": False, "error": "TTS request failed."}, status_code=502)
+        if response.status_code >= 400:
+            _log.warning("tts: HTTP %s %s", response.status_code, response.text[:200])
+            return JSONResponse(
+                {"ok": False, "error": "TTS returned HTTP %d." % response.status_code}, status_code=502
+            )
+        audio = response.content
+        _TTS_CACHE[key] = audio
+        while len(_TTS_CACHE) > _TTS_CACHE_MAX:
+            _TTS_CACHE.popitem(last=False)
+    _log.info(
+        "tts: %d chars -> %d bytes voice=%s speed=%.2f %s in %.2fs",
+        len(text), len(audio), TTS_VOICE, TTS_SPEED, "cache" if cached else "xai", time.monotonic() - started,
+    )
+    return Response(content=audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------------------
+# Two-way link to Electro (via a webhook routine). Replies are pushed back to
+# /electro/reply on this PC (loopback only) and the panel polls /electro/inbox.
+# ---------------------------------------------------------------------------
+ELECTRO_REPLY_LOG = ROOT / "electro-replies.jsonl"
+ELECTRO_SENT_LOG = ROOT / "electro-sent.jsonl"
+_electro_replies: list[dict[str, Any]] = []
+_electro_seq = 0
+
+
+def _now_iso() -> str:
+    return datetime.now(ZoneInfo(WEATHER_TZ)).isoformat(timespec="seconds")
+
+
+def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
+    try:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        _log.warning("electro: could not write %s: %s", path.name, exc)
+
+
+def _electro_load() -> None:
+    global _electro_seq
+    if not ELECTRO_REPLY_LOG.exists():
+        return
+    try:
+        for line in ELECTRO_REPLY_LOG.read_text(encoding="utf-8").splitlines()[-200:]:
+            row = json.loads(line)
+            _electro_replies.append(row)
+            _electro_seq = max(_electro_seq, int(row.get("seq", 0)))
+    except (OSError, ValueError):
+        pass
+
+
+_electro_load()
+
+
+@app.post("/electro/send")
+async def electro_send(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    text = str(body.get("text") or "").strip()
+    kind = re.sub(r"[^a-z_]", "", str(body.get("kind") or "ask").lower())[:20] or "ask"
+    if not text:
+        return JSONResponse({"ok": False, "error": "Say what to send to Electro first."}, status_code=400)
+    if not ELECTRO_WEBHOOK_SECRET or not ELECTRO_WEBHOOK_URL:
+        return JSONResponse(
+            {
+                "ok": False,
+                "configured": False,
+                "error": "link not configured: add LITTLE_ELECTRO_WEBHOOK_SECRET to .env",
+            },
+            status_code=503,
+        )
+    message_id = uuid.uuid4().hex[:12]
+    payload = {
+        "id": message_id,
+        "kind": kind,
+        "text": text[:4000],
+        "ts": _now_iso(),
+        "from": "Little Electro",
+    }
+    headers = {
+        "Authorization": "Bearer " + ELECTRO_WEBHOOK_SECRET,
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.post(ELECTRO_WEBHOOK_URL, headers=headers, json=payload)
+    except Exception as exc:
+        _log.warning("electro: send failed: %s", type(exc).__name__)
+        return JSONResponse({"ok": False, "error": "Could not reach Electro's webhook."}, status_code=502)
+    if response.status_code >= 400:
+        _log.warning("electro: webhook HTTP %s", response.status_code)
+        return JSONResponse(
+            {"ok": False, "error": "Electro's webhook returned HTTP %d." % response.status_code},
+            status_code=502,
+        )
+    _append_jsonl(ELECTRO_SENT_LOG, dict(payload))
+    _log.info("electro: sent %s (%s, %d chars)", message_id, kind, len(text))
+    return JSONResponse({"ok": True, "id": message_id, "kind": kind})
+
+
+@app.post("/electro/reply")
+async def electro_reply(request: Request) -> JSONResponse:
+    global _electro_seq
+    if _client_ip(request) not in ("127.0.0.1", "::1"):
+        return JSONResponse({"ok": False, "error": "Replies are accepted from this PC only."}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    text = str(body.get("text") or "").strip()
+    if not text:
+        return JSONResponse({"ok": False, "error": "Empty reply."}, status_code=400)
+    stamp = _now_iso()
+    _electro_seq += 1
+    row = {
+        "seq": _electro_seq,
+        "id": str(body.get("id") or "")[:40],
+        "text": text[:4000],
+        "ts": stamp,
+    }
+    _electro_replies.append(row)
+    del _electro_replies[:-200]
+    _append_jsonl(ELECTRO_REPLY_LOG, row)
+    _log.info("electro: reply %d stored (%d chars)", _electro_seq, len(text))
+    return JSONResponse({"ok": True, "seq": _electro_seq})
+
+
+@app.get("/electro/inbox")
+async def electro_inbox(since: str | None = None) -> JSONResponse:
+    if since is None or since == "":
+        return JSONResponse({"ok": True, "replies": [], "last": _electro_seq})
+    try:
+        cursor = int(since)
+    except ValueError:
+        cursor = 0
+    fresh = [row for row in _electro_replies if row["seq"] > cursor][:20]
+    return JSONResponse({"ok": True, "replies": fresh, "last": _electro_seq})
 
 
 if __name__ == "__main__":

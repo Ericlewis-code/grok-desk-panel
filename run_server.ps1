@@ -34,7 +34,7 @@ if (-not (Test-Path -LiteralPath ".env") -and (Test-Path -LiteralPath ".env.exam
     Write-Host "Copied .env.example to .env. Add your XAI_API_KEY there when you have one."
 }
 
-Write-Host "Starting Electro on http://0.0.0.0:8443"
+Write-Host "Starting Little Electro on http://0.0.0.0:8443"
 Write-Host "Open http://127.0.0.1:8443 in a desktop browser sized to 800x480 to test."
 Write-Host "HTTP is fine on a trusted LAN. For microphone access from another device, use HTTPS (mkcert is a good option)."
 & $venvPython -m uvicorn server:app --host 0.0.0.0 --port 8443

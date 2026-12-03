@@ -17,7 +17,8 @@ var KEYMAP = {
   preset1: ["1", "Digit1", "Numpad1"],
   preset2: ["2", "Digit2", "Numpad2"],
   preset3: ["3", "Digit3", "Numpad3"],
-  preset4: ["4", "Digit4", "Numpad4"]
+  preset4: ["4", "Digit4", "Numpad4"],
+  describe: ["5", "Digit5", "Numpad5"]
 };
 
 var WHEEL_SCROLL_STEP = 48;
@@ -89,6 +90,11 @@ function handlePanelKey(event) {
   if (inputMatches(KEYMAP.preset4, event)) {
     event.preventDefault();
     panel.runPreset("stop");
+    return;
+  }
+  if (inputMatches(KEYMAP.describe, event)) {
+    event.preventDefault();
+    panel.runPreset("describe");
   }
 }
 

@@ -1,10 +1,10 @@
 # Grok Desk Panel
 
-A starter backend and 800×480 panel page for running **Electro**, a Grok-powered desk companion, on a discontinued Spotify Car Thing. The Car Thing is only the screen, knob, buttons, and microphones. Your main PC holds the API key and does the work.
+A starter backend and 800×480 panel page for running **Little Electro**, Electro's Grok-powered desk-panel sidekick, on a discontinued Spotify Car Thing. The Car Thing is only the screen, knob, buttons, and microphones. Your main PC holds the API key and does the work.
 
 This repo is the PC side: a small FastAPI server and a kiosk page. After you flash a Linux kiosk image, the Car Thing opens that page full screen.
 
-The assistant's name on the panel is **Electro**. There are no Grok or xAI logos in the UI.
+The assistant's name on the panel is **Little Electro** (Electro's desk-panel sidekick). **Electro** is the bigger assistant it can message. There are no Grok or xAI logos in the UI.
 
 Suggested GitHub home (create the empty repo yourself before pushing): [github.com/Ericlewis-code/grok-desk-panel](https://github.com/Ericlewis-code/grok-desk-panel).
 
@@ -96,7 +96,7 @@ If Terbium's local-archive picker looks empty at `Documents\grok-desk-panel\imag
 
 ### 4. After a successful flash
 
-The ThingLabs boot screen is expected. The kiosk will not show Electro until the PC server and the SSH tunnel are running, and the kiosk URL override is in place (next section).
+The ThingLabs boot screen is expected. The kiosk will not show Little Electro until the PC server and the SSH tunnel are running, and the kiosk URL override is in place (next section).
 
 ## Point the kiosk at this server
 
@@ -189,3 +189,12 @@ git push -u origin main
 - A live `/ask` answer, and `/voice` transcription of a test WAV to "What is the weather today?".
 - The kiosk loading `http://localhost:8443/` (about 393 ms after a kiosk restart).
 - ALSA capture on the device. Tap-to-talk through Chromium still needs a spoken try after the media-access flags are applied.
+
+## Weather, screen description, voice, and the Electro link
+
+The Car Thing has **no internet**: its only route is the USB-NCM link to the PC (`10.42.1.232/29`, no gateway). Everything online goes through the PC server.
+
+- **Weather.** `GET /weather` fetches Open-Meteo (no key) for Los Angeles in Fahrenheit and mph, cached 10 minutes. The panel's weather tile shows it, and any question that mentions weather gets the live numbers injected into Little Electro's prompt.
+- **What's on screen.** The **Screen** button, key `5`, or saying "what's on screen", "describe the screen" or "what am I looking at" sends a compact DOM snapshot (not a screenshot) to `POST /describe`, which asks Grok for one or two sentences.
+- **Voice (Leo at 1.25x).** `POST /tts` calls xAI `/v1/tts` (`voice_id` leo, `speed` 1.25, MP3) using the key in `.env`. The panel plays answers, weather, and descriptions through it and falls back to browser speech if it fails. Override with `TTS_VOICE` and `TTS_SPEED`. **The Car Thing has no speaker or playback device** (`aplay -l` is empty and Chromium runs with `--disable-audio-output`), so audio plays and completes but is not audible there.
+- **Two-way link to Electro.** Say "ask Electro ..." or "tell Electro ...", or press **Ask Electro** (with typed text, or tap it, speak, and tap again to send). `POST /electro/send` forwards `{id, kind, text, ts, from}` to the webhook in `LITTLE_ELECTRO_WEBHOOK_URL` with `Authorization: Bearer <LITTLE_ELECTRO_WEBHOOK_SECRET>`. Put the secret in `.env` yourself; it is never committed. Replies are POSTed to `/electro/reply` (this PC only) and stored in memory plus `electro-replies.jsonl`; the panel polls `GET /electro/inbox?since=<n>` every 5 seconds and reads replies aloud. Replies take about a minute.

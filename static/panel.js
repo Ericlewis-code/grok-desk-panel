@@ -22,6 +22,9 @@
   var askBtn = document.getElementById("ask-btn");
   var micBtn = document.getElementById("mic-btn");
   var statusEl = document.getElementById("status");
+  var taglineEl = document.getElementById("tagline");
+  var screenBtn = document.getElementById("screen-btn");
+  var electroBtn = document.getElementById("electro-btn");
 
   var phase = "idle";
   var muted = false;
@@ -32,6 +35,15 @@
   var recorder = null;
   var chunks = [];
   var recordingStream = null;
+  var voiceMode = "";
+  var ttsAudio = null;
+  var ttsToken = 0;
+  var ttsState = "idle";
+  var electroPending = [];
+  var inboxCursor = null;
+  var DESCRIBE_RE = /what('?s| is| are)\s+(currently\s+)?(on|showing on)\s+(the\s+|my\s+|your\s+)?(screen|display|panel)|describe\s+(the\s+|my\s+|your\s+)?(screen|display|panel)|what\s+am\s+i\s+(looking|seeing)\s+(at|on)/i;
+  var ELECTRO_RE = /^\W*(?:hey\s+|please\s+)?(ask|tell|message|ping|send)\s+electr(?:o|a)\b[\s,:.\-]*(?:to\s+|that\s+|about\s+)?([\s\S]*)$/i;
+  try { var storedCursor = window.localStorage.getItem("le_inbox_cursor"); inboxCursor = storedCursor === null ? null : parseInt(storedCursor, 10); } catch (err) {}
 
   function tokenFromUrl() {
     var params = new URLSearchParams(window.location.search);
@@ -123,21 +135,77 @@
     }
     setPhase("answering");
     answerWrap.scrollTop = 0;
-    if (!muted && payload.text && window.speechSynthesis) {
-      try {
-        window.speechSynthesis.cancel();
-        var utterance = new SpeechSynthesisUtterance(payload.text);
-        utterance.rate = 1;
-        window.speechSynthesis.speak(utterance);
-      } catch (err) {}
+    if (!payload.noSpeak) {
+      speak(payload.text);
     }
+  }
+
+  // ---- speech: Electro's voice (xAI "Leo" via the PC /tts), browser speech as fallback
+  function stopSpeaking() {
+    ttsToken++;
+    if (ttsAudio) {
+      try { ttsAudio.pause(); } catch (err) {}
+      if (ttsAudio._url) { try { URL.revokeObjectURL(ttsAudio._url); } catch (err2) {} }
+      ttsAudio = null;
+    }
+    if (window.speechSynthesis) {
+      try { window.speechSynthesis.cancel(); } catch (err3) {}
+    }
+    ttsState = "idle";
+  }
+
+  function speakFallback(text) {
+    ttsState = "fallback";
+    if (muted || !window.speechSynthesis) { return; }
+    try {
+      var utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = 1.1;
+      window.speechSynthesis.speak(utterance);
+    } catch (err) {}
+  }
+
+  function speak(text) {
+    if (muted || !text) { return; }
+    stopSpeaking();
+    var token = ++ttsToken;
+    if (demoMode) { speakFallback(text); return; }
+    var started = Date.now();
+    ttsState = "fetching";
+    fetch("/tts", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+      body: JSON.stringify({ text: text })
+    })
+      .then(function (res) {
+        if (!res.ok) { throw new Error("tts " + res.status); }
+        return res.blob();
+      })
+      .then(function (blob) {
+        if (token !== ttsToken) { return; }
+        var url = URL.createObjectURL(blob);
+        var audio = new Audio(url);
+        audio._url = url;
+        ttsAudio = audio;
+        audio.onended = function () { ttsState = "ended"; try { URL.revokeObjectURL(url); } catch (e) {} };
+        audio.onerror = function () { if (token === ttsToken) { speakFallback(text); } };
+        var playing = audio.play();
+        ttsState = "playing (" + (Date.now() - started) + " ms to start, " + blob.size + " bytes)";
+        if (playing && playing.catch) {
+          playing.catch(function (err) {
+            ttsState = "play blocked: " + (err && err.name);
+            if (token === ttsToken) { speakFallback(text); }
+          });
+        }
+      })
+      .catch(function (err) {
+        ttsState = "tts failed: " + (err && err.message);
+        if (token === ttsToken) { speakFallback(text); }
+      });
   }
 
   function goHome() {
     stopRecording(false);
-    if (window.speechSynthesis) {
-      try { window.speechSynthesis.cancel(); } catch (err) {}
-    }
+    stopSpeaking();
     setPhase("idle");
     setStatus(muted ? "Muted · press 4 or the knob to unmute" : "Press the knob or tap the mic to talk");
   }
@@ -158,17 +226,26 @@
     if (phase === "listening" || phase === "thinking") {
       return;
     }
-    stopRecording(false);
-    if (window.speechSynthesis) {
-      try { window.speechSynthesis.cancel(); } catch (err) {}
+    if (DESCRIBE_RE.test(question)) {
+      draftEl.value = "";
+      describeScreen(false);
+      return;
     }
+    var electroMatch = ELECTRO_RE.exec(question);
+    if (electroMatch) {
+      draftEl.value = "";
+      sendToElectro(electroMatch[2], /^(tell|message|send)$/i.test(electroMatch[1]) ? "tell" : "ask");
+      return;
+    }
+    stopRecording(false);
+    stopSpeaking();
     draftEl.value = "";
     updateAskButton();
     heardEl.textContent = question;
     answerEl.textContent = "";
     sourcesEl.innerHTML = "";
     setPhase("thinking");
-    setStatus("Electro is thinking");
+    setStatus("Little Electro is thinking");
 
     fetch("/ask", {
       method: "POST",
@@ -220,11 +297,14 @@
   }
 
   function finishVoiceUpload(blob) {
+    var mode = voiceMode;
+    voiceMode = "";
+    electroBtn.classList.remove("armed");
     setPhase("thinking");
-    setStatus("Electro is thinking");
+    setStatus(mode === "electro" ? "Getting your message for Electro" : "Little Electro is thinking");
     var form = new FormData();
     form.append("file", blob, "clip.webm");
-    fetch("/voice", {
+    fetch("/voice" + (mode === "electro" ? "?mode=electro" : ""), {
       method: "POST",
       headers: authHeaders(),
       body: form
@@ -245,6 +325,18 @@
           var fallbackQ = body.transcript || "Voice question";
           showAnswer(fallbackQ, { text: body.error || "Voice request failed.", sources: [] });
           setStatus(body.error || "Voice request failed");
+          return;
+        }
+        if (body.action === "describe") {
+          describeScreen(true);
+          return;
+        }
+        if (body.action === "electro") {
+          if (body.message) {
+            sendToElectro(body.message, body.kind || "ask");
+          } else {
+            armElectroVoice(false);
+          }
           return;
         }
         var question = body.transcript || "Voice question";
@@ -310,7 +402,7 @@
         stopRecording(true);
       } else {
         setPhase("thinking");
-        setStatus("Electro is thinking");
+        setStatus("Little Electro is thinking");
         ask("Sample voice question");
       }
       return;
@@ -334,9 +426,7 @@
       stopRecording(false);
       setPhase("idle");
     }
-    if (window.speechSynthesis) {
-      try { window.speechSynthesis.cancel(); } catch (err) {}
-    }
+    stopSpeaking();
     muted = !muted;
     if (muted) {
       micBtn.classList.add("muted");
@@ -361,6 +451,10 @@
       ask("What's the weather?");
     } else if (name === "news") {
       ask("Give me a short news brief.");
+    } else if (name === "describe") {
+      if (!busy()) { describeScreen(false); }
+    } else if (name === "electro") {
+      electroButton();
     } else if (name === "repeat") {
       repeatLast();
     } else if (name === "stop") {
@@ -402,8 +496,225 @@
     runPreset: runPreset,
     stopMute: stopMute,
     ask: ask,
-    isBusy: busy
+    isBusy: busy,
+    describeScreen: function () { describeScreen(false); },
+    ttsState: function () { return ttsState; }
   };
+
+  // ---- "What's on screen": a DOM snapshot (no screenshot) described by the PC
+  function isVisible(el) {
+    return !!el && !el.hidden && el.offsetParent !== null;
+  }
+
+  function snapshot() {
+    var snap = {
+      screen: "Little Electro desk panel, 800x480",
+      clock: clockEl.textContent,
+      date: dateEl.textContent,
+      mode: phase,
+      muted: muted,
+      badge: badgeEl.textContent,
+      status: statusEl.textContent
+    };
+    if (isVisible(weatherEl)) { snap.weather = weatherEl.textContent; }
+    if (isVisible(listeningMsg)) { snap.hint = listeningMsg.textContent; }
+    if (isVisible(thinkingMsg)) { snap.hint = thinkingMsg.textContent; }
+    if (isVisible(answerWrap)) {
+      snap.question = heardEl.textContent;
+      snap.answer = answerEl.textContent.slice(0, 600);
+      var cards = sourcesEl.querySelectorAll(".source-card");
+      if (cards.length) {
+        snap.sources = [];
+        for (var i = 0; i < cards.length && i < 5; i++) { snap.sources.push(cards[i].textContent); }
+      }
+    }
+    if (draftEl.value) { snap.typed_text = draftEl.value; }
+    var buttons = document.querySelectorAll("button");
+    snap.buttons = [];
+    for (var b = 0; b < buttons.length; b++) {
+      var btn = buttons[b];
+      if (!isVisible(btn)) { continue; }
+      var label = btn.getAttribute("aria-label") || btn.textContent.trim();
+      var state = btn.disabled ? " (disabled)" : "";
+      if (btn.classList.contains("listening")) { state = " (listening)"; }
+      if (btn.classList.contains("muted")) { state = " (muted)"; }
+      snap.buttons.push(label + state);
+    }
+    if (electroPending.length) { snap.waiting_for_electro_reply = electroPending.length; }
+    return snap;
+  }
+
+  function describeScreen(fromVoice) {
+    var snap = snapshot();
+    if (fromVoice) { snap.mode = "idle"; delete snap.hint; }
+    stopRecording(false);
+    stopSpeaking();
+    heardEl.textContent = "What's on screen";
+    answerEl.textContent = "";
+    sourcesEl.innerHTML = "";
+    setPhase("thinking");
+    setStatus("Looking at my screen");
+    fetch("/describe", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+      body: JSON.stringify({ snapshot: snap })
+    })
+      .then(function (res) {
+        return res.json().then(function (body) { return body; });
+      })
+      .then(function (body) {
+        if (!body || !body.ok) {
+          showAnswer("What's on screen", { text: (body && body.error) || "I couldn't describe the screen.", sources: [], noSpeak: true });
+          return;
+        }
+        showAnswer("What's on screen", body);
+        setStatus(body.demo ? "Sample description" : "Screen described");
+      })
+      .catch(function () {
+        showAnswer("What's on screen", { text: "Could not reach the PC backend.", sources: [], noSpeak: true });
+      });
+  }
+
+  // ---- Two-way link to Electro (replies take about a minute)
+  function updateElectroUi() {
+    var now = Date.now();
+    electroPending = electroPending.filter(function (item) { return now - item.at < 15 * 60 * 1000; });
+    taglineEl.textContent = electroPending.length ? "Waiting for Electro's reply…" : "Electro's desk-panel sidekick";
+    if (electroPending.length) {
+      electroBtn.classList.add("waiting");
+    } else {
+      electroBtn.classList.remove("waiting");
+    }
+  }
+
+  function armElectroVoice(startNow) {
+    voiceMode = "electro";
+    electroBtn.classList.add("armed");
+    if (startNow) {
+      toggleTalk();
+      if (phase === "listening") { setStatus("Listening · say your message for Electro, then tap to send"); }
+    } else {
+      setPhase("idle");
+      setStatus("Tap the mic and say what to send to Electro");
+    }
+  }
+
+  function electroButton() {
+    if (phase === "thinking") { return; }
+    if (phase === "listening") { toggleTalk(); return; }
+    var typed = draftEl.value.trim();
+    if (typed) {
+      sendToElectro(typed, "ask");
+    } else {
+      armElectroVoice(true);
+    }
+  }
+
+  function sendToElectro(text, kind) {
+    var message = (text || "").trim();
+    if (!message) {
+      armElectroVoice(false);
+      return;
+    }
+    stopRecording(false);
+    stopSpeaking();
+    draftEl.value = "";
+    updateAskButton();
+    var label = "To Electro: " + message;
+    heardEl.textContent = label;
+    answerEl.textContent = "";
+    sourcesEl.innerHTML = "";
+    setPhase("thinking");
+    setStatus("Sending to Electro");
+    fetch("/electro/send", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+      body: JSON.stringify({ text: message, kind: kind || "ask" })
+    })
+      .then(function (res) {
+        return res.json().then(function (body) { return body; });
+      })
+      .then(function (body) {
+        if (!body || !body.ok) {
+          var err = (body && body.error) || "Could not send to Electro.";
+          showAnswer(label, { text: err, sources: [], noSpeak: true });
+          setStatus(err);
+          return;
+        }
+        electroPending.push({ id: body.id, at: Date.now() });
+        updateElectroUi();
+        showAnswer(label, {
+          text: "Sent to Electro. Replies usually take about a minute. I'll show it here and read it out when it arrives.",
+          sources: [],
+          noSpeak: true
+        });
+        setStatus("Sent to Electro · waiting for a reply (about a minute)");
+      })
+      .catch(function () {
+        showAnswer(label, { text: "Could not reach the PC backend.", sources: [], noSpeak: true });
+        setStatus("Could not reach the PC backend");
+      });
+  }
+
+  function setInboxCursor(value) {
+    inboxCursor = value;
+    try { window.localStorage.setItem("le_inbox_cursor", String(value)); } catch (err) {}
+  }
+
+  function pollInbox() {
+    var url = "/electro/inbox" + (inboxCursor === null ? "" : "?since=" + inboxCursor);
+    fetch(url, { headers: authHeaders(), cache: "no-store" })
+      .then(function (res) { return res.json(); })
+      .then(function (body) {
+        if (!body || !body.ok) { return; }
+        if (inboxCursor === null) {
+          setInboxCursor(body.last);
+          return;
+        }
+        if (!body.replies || !body.replies.length) { return; }
+        if (phase === "listening" || phase === "thinking") { return; }
+        var reply = body.replies[0];
+        setInboxCursor(reply.seq);
+        var matched = false;
+        electroPending = electroPending.filter(function (item) {
+          if (!matched && (item.id === reply.id || !reply.id)) { matched = true; return false; }
+          return true;
+        });
+        if (!matched && electroPending.length) { electroPending.shift(); }
+        updateElectroUi();
+        showAnswer("Electro replied", { text: reply.text, sources: [] });
+        setStatus("Reply from Electro");
+      })
+      .catch(function () {});
+  }
+
+  // ---- Weather tile (the PC fetches Open-Meteo; the Car Thing has no internet)
+  function loadWeather() {
+    fetch("/weather", { headers: authHeaders(), cache: "no-store" })
+      .then(function (res) { return res.json(); })
+      .then(function (body) {
+        if (body && body.ok && body.summary) {
+          weatherEl.textContent = body.summary;
+          weatherEl.hidden = false;
+        } else if (!demoMode) {
+          weatherEl.hidden = true;
+        }
+      })
+      .catch(function () {
+        if (!demoMode) { weatherEl.hidden = true; }
+      });
+  }
+
+  screenBtn.addEventListener("click", function () {
+    if (!busy()) { describeScreen(false); }
+  });
+  electroBtn.addEventListener("click", function () {
+    electroButton();
+  });
+  setInterval(pollInbox, 5000);
+  setInterval(updateElectroUi, 30000);
+  setInterval(loadWeather, 10 * 60 * 1000);
+  pollInbox();
 
   function syncClock() {
     var sent = Date.now();
@@ -430,12 +741,11 @@
       if (demoMode) {
         badgeEl.textContent = "Demo · sample answers only";
         badgeEl.classList.remove("live");
-        weatherEl.hidden = false;
       } else {
-        badgeEl.textContent = "Live · Electro";
+        badgeEl.textContent = "Live · Little Electro";
         badgeEl.classList.add("live");
-        weatherEl.hidden = true;
       }
+      loadWeather();
     })
     .catch(function () {});
 

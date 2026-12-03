@@ -249,3 +249,21 @@ html, body {
   background: #3A4148;
   border-radius: 3px;
 }
+
+.side-btn {
+  height: 52px;
+  flex-shrink: 0;
+  margin-right: 10px;
+  padding: 0 14px;
+  border-radius: 26px;
+  border: 1px solid #3A4148;
+  background: #2A3138;
+  color: #EDE8E0;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.side-btn:disabled { opacity: 0.5; cursor: default; }
+#electro-btn.waiting { border-color: #D8C4A0; color: #D8C4A0; }
+#electro-btn.armed { background: #4E7D6C; border-color: #A8D4C4; }
