@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=800, height=480, initial-scale=1, user-scalable=no">
+  <title>Car Thing key test</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: #0E1114; color: #EDE8E0; font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif; }
+    #screen { width: 800px; height: 480px; margin: 0 auto; background: #1A1F24; padding: 16px 20px; display: flex; flex-direction: column; }
+    h1 { font-size: 20px; margin: 0 0 4px; font-weight: 600; }
+    p { margin: 0 0 10px; color: #9AA3A8; font-size: 13px; }
+    #current { background: #12161A; border: 1px solid #3A4148; border-radius: 12px; padding: 12px 14px; font-size: 15px; line-height: 1.45; flex-shrink: 0; }
+    #current strong { color: #A8D4C4; }
+    #log { flex: 1; min-height: 0; overflow-y: auto; margin-top: 12px; font-size: 13px; line-height: 1.4; color: #C8C2B8; }
+    .row { padding: 4px 0; border-bottom: 1px solid #2A3138; }
+    a { color: #6F9E8A; }
+  </style>
+</head>
+<body>
+  <div id="screen">
+    <h1>Key and wheel test</h1>
+    <p>Press the knob, turn it, and use the four top buttons and back. Copy the codes into <code>static/input.js</code>. <a href="/">Back to Electro</a></p>
+    <div id="current">Waiting for input…</div>
+    <div id="log"></div>
+  </div>
+  <script>
+    var current = document.getElementById("current");
+    var log = document.getElementById("log");
+
+    function line(html) {
+      current.innerHTML = html;
+      var row = document.createElement("div");
+      row.className = "row";
+      row.innerHTML = html;
+      log.insertBefore(row, log.firstChild);
+    }
+
+    document.addEventListener("keydown", function (event) {
+      event.preventDefault();
+      line(
+        "<strong>keydown</strong> key=<strong>" + String(event.key) +
+        "</strong> code=<strong>" + String(event.code) +
+        "</strong> keyCode=<strong>" + String(event.keyCode) +
+        "</strong> which=" + String(event.which) +
+        " repeat=" + String(event.repeat) +
+        " ctrl=" + event.ctrlKey + " alt=" + event.altKey +
+        " shift=" + event.shiftKey + " meta=" + event.metaKey
+      );
+    });
+
+    document.addEventListener("keyup", function (event) {
+      line(
+        "<strong>keyup</strong> key=" + String(event.key) +
+        " code=" + String(event.code) +
+        " keyCode=" + String(event.keyCode)
+      );
+    });
+
+    document.addEventListener("wheel", function (event) {
+      event.preventDefault();
+      line(
+        "<strong>wheel</strong> deltaX=" + event.deltaX +
+        " deltaY=" + event.deltaY +
+        " deltaZ=" + event.deltaZ +
+        " deltaMode=" + event.deltaMode +
+        " (0=pixel, 1=line, 2=page)"
+      );
+    }, { passive: false });
+  </script>
+</body>
+</html>

@@ -1,0 +1,251 @@
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: #0E1114;
+  color: #EDE8E0;
+  font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  overflow: hidden;
+}
+
+#screen {
+  width: 800px;
+  height: 480px;
+  margin: 0 auto;
+  background: #1A1F24;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px 10px;
+  overflow: hidden;
+}
+
+#top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-shrink: 0;
+}
+
+#brand {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+
+#tagline {
+  font-size: 12px;
+  color: #9AA3A8;
+  margin-top: 2px;
+}
+
+#badge {
+  font-size: 11px;
+  color: #D8C4A0;
+  border: 1px solid #5C5346;
+  border-radius: 9999px;
+  padding: 5px 10px;
+  margin-left: 12px;
+  flex-shrink: 0;
+  max-width: 280px;
+  text-align: center;
+}
+
+#badge.live {
+  color: #A8D4C4;
+  border-color: #3E4A42;
+}
+
+#stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#stage.idle {
+  justify-content: center;
+}
+
+#stage.active {
+  justify-content: flex-start;
+  padding-top: 10px;
+}
+
+#clock-block {
+  flex-shrink: 0;
+}
+
+#stage.idle #clock-block {
+  text-align: center;
+}
+
+#clock {
+  font-weight: 600;
+  letter-spacing: -2px;
+  line-height: 1;
+}
+
+#stage.idle #clock { font-size: 108px; }
+#stage.active #clock { font-size: 40px; }
+
+#date {
+  color: #C8C2B8;
+}
+
+#stage.idle #date { font-size: 18px; margin-top: 10px; }
+#stage.active #date { font-size: 13px; margin-top: 4px; }
+
+#weather {
+  display: inline-block;
+  margin-top: 10px;
+  font-size: 13px;
+  color: #9AA3A8;
+  border: 1px solid #3A4148;
+  border-radius: 9999px;
+  padding: 4px 12px;
+}
+
+#stage.active #weather { margin-top: 6px; font-size: 12px; }
+
+.hint {
+  margin-top: 22px;
+  font-size: 20px;
+}
+
+#listening-msg { color: #A8D4C4; }
+#thinking-msg { color: #C8C2B8; }
+
+#answer-wrap {
+  margin-top: 14px;
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  padding-right: 6px;
+}
+
+#heard {
+  font-size: 13px;
+  color: #9AA3A8;
+  margin-bottom: 8px;
+}
+
+#answer {
+  font-size: 22px;
+  line-height: 1.35;
+  color: #EDE8E0;
+}
+
+#sources {
+  margin-top: 12px;
+  overflow: hidden;
+}
+
+.source-card {
+  display: inline-block;
+  font-size: 12px;
+  color: #B7C4B8;
+  border: 1px solid #3E4A42;
+  border-radius: 9999px;
+  padding: 5px 10px;
+  margin-right: 6px;
+  margin-bottom: 6px;
+}
+
+#dock {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-top: 10px;
+}
+
+#input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  margin-right: 12px;
+}
+
+#draft {
+  width: 100%;
+  height: 52px;
+  border-radius: 26px;
+  border: 1px solid #3A4148;
+  background: #12161A;
+  color: #EDE8E0;
+  font-family: inherit;
+  font-size: 16px;
+  padding: 0 88px 0 18px;
+  outline: none;
+}
+
+#draft:disabled { opacity: 0.6; }
+
+#ask-btn {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 20px;
+  background: #2A3138;
+  color: #8B949A;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: default;
+}
+
+#ask-btn.ready {
+  background: #6F9E8A;
+  color: #10211A;
+  cursor: pointer;
+}
+
+#mic-btn {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  flex-shrink: 0;
+  border-radius: 32px;
+  border: 0;
+  background: #6F9E8A;
+  color: #10211A;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+#mic-btn:disabled { cursor: default; opacity: 0.85; }
+
+#mic-btn.listening {
+  background: #4E7D6C;
+  border: 3px solid #A8D4C4;
+}
+
+#mic-btn.muted {
+  background: #2A3138;
+  color: #8B949A;
+}
+
+#status {
+  margin-top: 6px;
+  font-size: 13px;
+  color: #9AA3A8;
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#answer-wrap::-webkit-scrollbar { width: 6px; }
+#answer-wrap::-webkit-scrollbar-thumb {
+  background: #3A4148;
+  border-radius: 3px;
+}

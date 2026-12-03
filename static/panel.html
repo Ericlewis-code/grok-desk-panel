@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=800, height=480, initial-scale=1, user-scalable=no">
+  <title>Electro</title>
+  <link rel="stylesheet" href="/static/panel.css">
+</head>
+<body>
+  <div id="screen">
+    <header id="top">
+      <div>
+        <div id="brand">Electro</div>
+        <div id="tagline">Personal desk companion</div>
+      </div>
+      <div id="badge">Demo · sample answers only</div>
+    </header>
+
+    <main id="stage">
+      <div id="clock-block">
+        <div id="clock">--:--</div>
+        <div id="date"></div>
+        <div id="weather">Sample weather · 62°F · partly cloudy</div>
+      </div>
+
+      <div id="listening-msg" class="hint" hidden>Listening</div>
+      <div id="thinking-msg" class="hint" hidden>Electro is thinking</div>
+
+      <div id="answer-wrap" hidden>
+        <div id="heard"></div>
+        <div id="answer"></div>
+        <div id="sources"></div>
+      </div>
+    </main>
+
+    <footer id="dock">
+      <div id="input-wrap">
+        <input id="draft" type="text" placeholder="Type a question" autocomplete="off" spellcheck="false">
+        <button id="ask-btn" type="button" disabled>Ask</button>
+      </div>
+      <button id="mic-btn" type="button" aria-label="Tap to talk">
+        <svg width="28" height="28" viewBox="0 0 36 36" aria-hidden="true">
+          <rect x="13" y="6" width="10" height="16" rx="5" fill="currentColor"></rect>
+          <path d="M10 17c0 4.4 3.6 8 8 8s8-3.6 8-8" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
+          <path d="M18 25v5M13 30h10" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"></path>
+        </svg>
+      </button>
+    </footer>
+    <div id="status">Press the knob or tap the mic to talk</div>
+  </div>
+  <script src="/static/panel.js"></script>
+  <script src="/static/input.js"></script>
+</body>
+</html>
