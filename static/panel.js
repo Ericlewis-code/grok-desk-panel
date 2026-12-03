@@ -1,6 +1,11 @@
 (function () {
   var TIME_ZONE = "America/Los_Angeles";
-  var MIC_CONSTRAINTS = { audio: true, video: false };
+  // Car Thing mic is very quiet. Browser noise suppression / auto gain can erase weak speech,
+  // so capture it raw; the PC server normalizes the level before transcribing.
+  var MIC_CONSTRAINTS = {
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+    video: false
+  };
 
   var stage = document.getElementById("stage");
   var clockEl = document.getElementById("clock");
@@ -274,9 +279,9 @@
             recordingStream.getTracks().forEach(function (track) { track.stop(); });
             recordingStream = null;
           }
-          if (blob.size === 0) {
+          if (blob.size < 600) {
             setPhase("idle");
-            setStatus("I didn't catch any audio. Try again, or type a question.");
+            setStatus("That recording was empty. Tap the mic, speak, then tap again to send.");
             return;
           }
           finishVoiceUpload(blob);
