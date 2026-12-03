@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -238,7 +239,10 @@ def _pacific_now_label() -> str:
 
 
 async def _ask_xai(question: str) -> dict[str, Any]:
-    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": "Current local time: " + _pacific_now_label() + "."},
+    ]
     if _WEATHER_RE.search(question):
         context = await _weather_context()
         if context:
@@ -737,6 +741,7 @@ ELECTRO_REPLY_LOG = ROOT / "electro-replies.jsonl"
 ELECTRO_SENT_LOG = ROOT / "electro-sent.jsonl"
 _electro_replies: list[dict[str, Any]] = []
 _electro_seq = 0
+_electro_sent_at: dict[str, float] = {}
 
 
 def _now_iso() -> str:
@@ -800,6 +805,10 @@ async def electro_send(request: Request) -> JSONResponse:
         "Authorization": "Bearer " + ELECTRO_WEBHOOK_SECRET,
         "Content-Type": "application/json",
     }
+    sent_mono = time.monotonic()
+    _electro_sent_at[message_id] = sent_mono
+    while len(_electro_sent_at) > 50:
+        _electro_sent_at.pop(next(iter(_electro_sent_at)))
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             response = await client.post(ELECTRO_WEBHOOK_URL, headers=headers, json=payload)
@@ -812,9 +821,17 @@ async def electro_send(request: Request) -> JSONResponse:
             {"ok": False, "error": "Electro's webhook returned HTTP %d." % response.status_code},
             status_code=502,
         )
-    _append_jsonl(ELECTRO_SENT_LOG, dict(payload))
-    _log.info("electro: sent %s (%s, %d chars)", message_id, kind, len(text))
-    return JSONResponse({"ok": True, "id": message_id, "kind": kind})
+    webhook_ms = int((time.monotonic() - sent_mono) * 1000)
+    row = dict(payload)
+    row["webhook_status"] = response.status_code
+    row["webhook_ms"] = webhook_ms
+    _append_jsonl(ELECTRO_SENT_LOG, row)
+    _log.info("electro: sent %s (%s, %d chars) webhook HTTP %d in %d ms",
+              message_id, kind, len(text), response.status_code, webhook_ms)
+    return JSONResponse(
+        {"ok": True, "id": message_id, "kind": kind,
+         "webhook_status": response.status_code, "webhook_ms": webhook_ms}
+    )
 
 
 @app.post("/electro/reply")
@@ -839,22 +856,33 @@ async def electro_reply(request: Request) -> JSONResponse:
         "text": text[:4000],
         "ts": stamp,
     }
+    started = _electro_sent_at.get(row["id"])
+    if started is not None:
+        row["latency_s"] = round(time.monotonic() - started, 1)
     _electro_replies.append(row)
     del _electro_replies[:-200]
     _append_jsonl(ELECTRO_REPLY_LOG, row)
-    _log.info("electro: reply %d stored (%d chars)", _electro_seq, len(text))
+    _log.info("electro: reply %d stored (%d chars)%s", _electro_seq, len(text),
+              " %.1fs after send" % row["latency_s"] if "latency_s" in row else "")
     return JSONResponse({"ok": True, "seq": _electro_seq})
 
 
 @app.get("/electro/inbox")
-async def electro_inbox(since: str | None = None) -> JSONResponse:
+async def electro_inbox(since: str | None = None, wait: float = 0.0) -> JSONResponse:
+    """New replies after `since`. With wait=N (max 25 s) the request is held open until a
+    reply arrives (long poll), so the panel hears about it within ~100 ms."""
     if since is None or since == "":
         return JSONResponse({"ok": True, "replies": [], "last": _electro_seq})
     try:
         cursor = int(since)
     except ValueError:
         cursor = 0
-    fresh = [row for row in _electro_replies if row["seq"] > cursor][:20]
+    deadline = time.monotonic() + max(0.0, min(float(wait or 0.0), 25.0))
+    while True:
+        fresh = [row for row in _electro_replies if row["seq"] > cursor][:20]
+        if fresh or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.1)
     return JSONResponse({"ok": True, "replies": fresh, "last": _electro_seq})
 
 

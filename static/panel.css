@@ -267,3 +267,18 @@ html, body {
 .side-btn:disabled { opacity: 0.5; cursor: default; }
 #electro-btn.waiting { border-color: #D8C4A0; color: #D8C4A0; }
 #electro-btn.armed { background: #4E7D6C; border-color: #A8D4C4; }
+
+#level-meter {
+  width: 260px;
+  height: 8px;
+  margin: 14px auto 0;
+  border-radius: 4px;
+  background: #2A3138;
+  overflow: hidden;
+}
+#level-fill {
+  height: 100%;
+  width: 0%;
+  background: #4E7D6C;
+}
+#level-fill.hot { background: #A8D4C4; }

@@ -25,6 +25,7 @@
   var taglineEl = document.getElementById("tagline");
   var screenBtn = document.getElementById("screen-btn");
   var electroBtn = document.getElementById("electro-btn");
+  var levelFill = document.getElementById("level-fill");
 
   var phase = "idle";
   var muted = false;
@@ -36,6 +37,14 @@
   var chunks = [];
   var recordingStream = null;
   var voiceMode = "";
+  // Tap once to talk: an RMS voice-activity detector ends the clip after you pause.
+  // A fresh capture stream has a click and a slow DC settle for ~1 s, so a high-pass filter feeds the
+  // analyser, the noise floor is a running minimum from calibrateFrom on, and detection arms at armAt.
+  var VAD = { calibrateFrom: 400, armAt: 600, minThreshold: 0.004, floorCap: 0.012, mult: 3,
+              silenceMs: 1200, noSpeechMs: 6000, maxMs: 15000, tickMs: 50 };
+  var vad = null;
+  var lastVad = {};
+  var lastReplyAt = 0;
   var ttsAudio = null;
   var ttsToken = 0;
   var ttsState = "idle";
@@ -277,7 +286,100 @@
     return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
   }
 
+  function stopVad() {
+    if (vad) {
+      clearInterval(vad.timer);
+      try { vad.source.disconnect(); } catch (err) {}
+      try { vad.ctx.close(); } catch (err2) {}
+      vad = null;
+    }
+    if (levelFill) {
+      levelFill.style.width = "0%";
+      levelFill.classList.remove("hot");
+    }
+  }
+
+  function vadFinish(send) {
+    lastVad.result = send ? "auto-send" : "no-speech";
+    if (send) {
+      stopRecording(true);
+      return;
+    }
+    stopRecording(false);
+    voiceMode = "";
+    electroBtn.classList.remove("armed");
+    setPhase("idle");
+    setStatus("I didn't hear anything. Tap the mic and try again.");
+  }
+
+  function vadTick() {
+    if (!vad) { return; }
+    if (vad.ctx.state === "suspended") { try { vad.ctx.resume(); } catch (err) {} }
+    vad.analyser.getFloatTimeDomainData(vad.buf);
+    var sum = 0;
+    for (var i = 0; i < vad.buf.length; i++) { sum += vad.buf[i] * vad.buf[i]; }
+    var rms = Math.sqrt(sum / vad.buf.length);
+    var now = Date.now();
+    var t = now - vad.start;
+    vad.ema = vad.ema === null ? rms : vad.ema * 0.7 + rms * 0.3;
+    if (t >= VAD.calibrateFrom) {
+      vad.floor = vad.floor === null ? vad.ema : Math.min(vad.floor, vad.ema);
+      vad.threshold = Math.max(Math.min(vad.floor, VAD.floorCap) * VAD.mult, VAD.minThreshold);
+      lastVad.floor = vad.floor;
+      lastVad.threshold = vad.threshold;
+    }
+    if (levelFill) {
+      levelFill.style.width = Math.min(100, Math.sqrt(rms / 0.08) * 100) + "%";
+      if (vad.threshold !== null && rms > vad.threshold) { levelFill.classList.add("hot"); } else { levelFill.classList.remove("hot"); }
+    }
+    if (vad.threshold !== null && t >= VAD.armAt) {
+      if (rms > vad.threshold) {
+        vad.hot++;
+        if (vad.hot >= 3 && !vad.speech) {
+          vad.speech = true;
+          lastVad.speechAt = t;
+          setStatus("Listening · I hear you, I'll send when you pause (tap to send now)");
+        }
+      } else {
+        vad.hot = 0;
+      }
+      if (vad.speech && rms > vad.threshold * 0.7) { vad.lastVoice = now; }
+      lastVad.peakRms = Math.max(lastVad.peakRms || 0, rms);
+    }
+    if (vad.speech && now - vad.lastVoice >= VAD.silenceMs) {
+      vadFinish(true);
+    } else if (!vad.speech && t >= VAD.noSpeechMs) {
+      vadFinish(false);
+    } else if (t >= VAD.maxMs) {
+      vadFinish(vad.speech);
+    }
+  }
+
+  function startVad(stream) {
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    lastVad = { startedAt: Date.now() };
+    if (!Ctx) { return; }
+    try {
+      var ctx = new Ctx();
+      var source = ctx.createMediaStreamSource(stream);
+      var analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      var highpass = ctx.createBiquadFilter();
+      highpass.type = "highpass";
+      highpass.frequency.value = 120;
+      source.connect(highpass);
+      highpass.connect(analyser);
+      vad = { ctx: ctx, source: source, analyser: analyser, buf: new Float32Array(analyser.fftSize),
+              start: Date.now(), ema: null, floor: null, threshold: null, speech: false, hot: 0,
+              lastVoice: 0, timer: null };
+      vad.timer = setInterval(vadTick, VAD.tickMs);
+    } catch (err) {
+      vad = null;
+    }
+  }
+
   function stopRecording(send) {
+    stopVad();
     if (recordingStream) {
       recordingStream.getTracks().forEach(function (track) {
         track.stop();
@@ -380,7 +482,10 @@
         };
         recorder.start();
         setPhase("listening");
-        setStatus("Listening · press the knob or tap the mic to send");
+        setStatus(voiceMode === "electro"
+          ? "Listening · say your message for Electro, I'll send when you pause"
+          : "Listening · just speak, I'll send when you pause (tap to send now)");
+        startVad(stream);
       })
       .catch(function () {
         setPhase("idle");
@@ -498,7 +603,9 @@
     ask: ask,
     isBusy: busy,
     describeScreen: function () { describeScreen(false); },
-    ttsState: function () { return ttsState; }
+    ttsState: function () { return ttsState; },
+    vadState: function () { return JSON.stringify(lastVad); },
+    lastReplyAt: function () { return lastReplyAt; }
   };
 
   // ---- "What's on screen": a DOM snapshot (no screenshot) described by the PC
@@ -621,11 +728,15 @@
     draftEl.value = "";
     updateAskButton();
     var label = "To Electro: " + message;
-    heardEl.textContent = label;
-    answerEl.textContent = "";
-    sourcesEl.innerHTML = "";
-    setPhase("thinking");
-    setStatus("Sending to Electro");
+    // Instant local acknowledgment: show and say it before the network call returns.
+    showAnswer(label, {
+      text: "Sent to Electro. Replies usually take about a minute. I'll show it here and read it out when it arrives.",
+      sources: [],
+      noSpeak: true
+    });
+    setStatus("Sent to Electro · waiting for a reply (about a minute)");
+    speak("Sent to Electro.");
+    var sentAt = Date.now();
     fetch("/electro/send", {
       method: "POST",
       headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
@@ -637,21 +748,17 @@
       .then(function (body) {
         if (!body || !body.ok) {
           var err = (body && body.error) || "Could not send to Electro.";
-          showAnswer(label, { text: err, sources: [], noSpeak: true });
+          stopSpeaking();
+          if (heardEl.textContent === label) { answerEl.textContent = err; }
           setStatus(err);
           return;
         }
-        electroPending.push({ id: body.id, at: Date.now() });
+        electroPending.push({ id: body.id, at: sentAt });
         updateElectroUi();
-        showAnswer(label, {
-          text: "Sent to Electro. Replies usually take about a minute. I'll show it here and read it out when it arrives.",
-          sources: [],
-          noSpeak: true
-        });
-        setStatus("Sent to Electro · waiting for a reply (about a minute)");
       })
       .catch(function () {
-        showAnswer(label, { text: "Could not reach the PC backend.", sources: [], noSpeak: true });
+        stopSpeaking();
+        if (heardEl.textContent === label) { answerEl.textContent = "Could not reach the PC backend."; }
         setStatus("Could not reach the PC backend");
       });
   }
@@ -661,31 +768,41 @@
     try { window.localStorage.setItem("le_inbox_cursor", String(value)); } catch (err) {}
   }
 
-  function pollInbox() {
-    var url = "/electro/inbox" + (inboxCursor === null ? "" : "?since=" + inboxCursor);
+  function deliverReply(reply) {
+    setInboxCursor(reply.seq);
+    lastReplyAt = Date.now();
+    var matched = false;
+    electroPending = electroPending.filter(function (item) {
+      if (!matched && (item.id === reply.id || !reply.id)) { matched = true; return false; }
+      return true;
+    });
+    if (!matched && electroPending.length) { electroPending.shift(); }
+    updateElectroUi();
+    showAnswer("Electro replied", { text: reply.text, sources: [] });
+    setStatus("Reply from Electro");
+  }
+
+  // Long poll: the PC holds this request open (up to 20 s) and answers the moment a reply lands.
+  function inboxLoop() {
+    var url = "/electro/inbox" + (inboxCursor === null ? "" : "?since=" + inboxCursor + "&wait=20");
     fetch(url, { headers: authHeaders(), cache: "no-store" })
       .then(function (res) { return res.json(); })
       .then(function (body) {
-        if (!body || !body.ok) { return; }
-        if (inboxCursor === null) {
+        var delay = 0;
+        if (!body || !body.ok) {
+          delay = 3000;
+        } else if (inboxCursor === null) {
           setInboxCursor(body.last);
-          return;
+        } else if (body.replies && body.replies.length) {
+          if (phase === "listening" || phase === "thinking") {
+            delay = 700;
+          } else {
+            deliverReply(body.replies[0]);
+          }
         }
-        if (!body.replies || !body.replies.length) { return; }
-        if (phase === "listening" || phase === "thinking") { return; }
-        var reply = body.replies[0];
-        setInboxCursor(reply.seq);
-        var matched = false;
-        electroPending = electroPending.filter(function (item) {
-          if (!matched && (item.id === reply.id || !reply.id)) { matched = true; return false; }
-          return true;
-        });
-        if (!matched && electroPending.length) { electroPending.shift(); }
-        updateElectroUi();
-        showAnswer("Electro replied", { text: reply.text, sources: [] });
-        setStatus("Reply from Electro");
+        setTimeout(inboxLoop, delay);
       })
-      .catch(function () {});
+      .catch(function () { setTimeout(inboxLoop, 3000); });
   }
 
   // ---- Weather tile (the PC fetches Open-Meteo; the Car Thing has no internet)
@@ -711,10 +828,9 @@
   electroBtn.addEventListener("click", function () {
     electroButton();
   });
-  setInterval(pollInbox, 5000);
   setInterval(updateElectroUi, 30000);
   setInterval(loadWeather, 10 * 60 * 1000);
-  pollInbox();
+  inboxLoop();
 
   function syncClock() {
     var sent = Date.now();
@@ -746,6 +862,10 @@
         badgeEl.classList.add("live");
       }
       loadWeather();
+      if (!demoMode) {
+        fetch("/tts", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+          body: JSON.stringify({ text: "Sent to Electro." }) }).catch(function () {});
+      }
     })
     .catch(function () {});
 
